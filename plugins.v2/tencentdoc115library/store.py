@@ -1313,6 +1313,39 @@ class CatalogStore:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_playback_resource(self, resource_id: str) -> Optional[Dict[str, Any]]:
+        """允许已搬表的旧 STRM 继续播放，但不重新激活已删除资源的构建状态。"""
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM resource WHERE resource_id = ?", (resource_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            resource = dict(row)
+            if resource["status"] != "removed":
+                return resource
+            if resource["strm_status"] != "ready" or not resource["strm_path"]:
+                return None
+            # 不按片名推测替代资源。保留旧 ID 及文件列表，只有当前目录中仍有
+            # 完全相同的来源与版本时才接受旧入口；来源再次消失后自然失效。
+            equivalent = connection.execute(
+                """
+                SELECT 1 FROM resource
+                WHERE resource_id <> ? AND title = ? AND share_url = ?
+                    AND COALESCE(version, '') = ? AND COALESCE(year, '') = ?
+                    AND status NOT IN ('removed', 'invalid_share')
+                LIMIT 1
+                """,
+                (
+                    resource_id,
+                    resource["title"],
+                    resource["share_url"],
+                    resource["version"] or "",
+                    resource["year"] or "",
+                ),
+            ).fetchone()
+        return resource if equivalent is not None else None
+
     def find_metadata_source(
         self,
         media_id: str = "",

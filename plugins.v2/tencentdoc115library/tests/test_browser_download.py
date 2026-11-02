@@ -43,7 +43,7 @@ def browser_service(media_type="电影"):
         ),
     )
     service = BrowserDownloads(
-        SimpleNamespace(get_resource=lambda rid: resource),
+        SimpleNamespace(get_playback_resource=lambda rid: resource),
         resolver,
         lambda: {"action_signing_key": "private-secret"},
     )

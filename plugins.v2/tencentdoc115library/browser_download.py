@@ -45,8 +45,8 @@ class BrowserDownloads:
             return HTMLResponse(
                 "下载链接无效或已过期，请重新搜索。", status_code=401, headers=HEADERS
             )
-        resource = self.store.get_resource(resource_id)
-        if not resource or resource.get("status") in {"removed", "invalid_share"}:
+        resource = self.store.get_playback_resource(resource_id)
+        if not resource or resource.get("status") == "invalid_share":
             return HTMLResponse(
                 "资源不存在或分享已失效。", status_code=404, headers=HEADERS
             )

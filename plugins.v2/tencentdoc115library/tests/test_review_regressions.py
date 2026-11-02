@@ -267,7 +267,7 @@ def test_unknown_file_id_does_not_mark_valid_share_invalid():
         state["status"] = status
 
     store = SimpleNamespace(
-        get_resource=lambda *a: state,
+        get_playback_resource=lambda *a: state,
         get_resource_file=lambda *a: None,
         update_resource_status=update,
     )

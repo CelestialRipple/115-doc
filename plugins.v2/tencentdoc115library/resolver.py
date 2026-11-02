@@ -1089,8 +1089,8 @@ class ShareResolver:
 
         :return str: 115 临时下载地址
         """
-        resource = self.store.get_resource(resource_id)
-        if not resource or resource.get("status") == "removed":
+        resource = self.store.get_playback_resource(resource_id)
+        if not resource:
             raise ShareResolutionError(
                 "资源不存在或已从腾讯文档移除",
                 status_code=404,
@@ -1119,6 +1119,12 @@ class ShareResolver:
                 resource_id,
                 str(file_id).strip(),
             )
+            if not resource_file:
+                raise ShareResolutionError(
+                    "STRM 指定的剧集文件不存在",
+                    status_code=404,
+                    retryable=False,
+                )
             if resource_file:
                 str(resource_file.get("file_name") or "").strip()
         if known_file_id:

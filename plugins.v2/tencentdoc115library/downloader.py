@@ -94,8 +94,8 @@ class DirectDownloadManager:
                 None,
                 "已启用浏览器下载，请使用浏览器直链入口（原生按钮需安装配套前端适配）",
             )
-        resource = self.store.get_resource(resource_id)
-        if not resource or resource.get("status") == "removed":
+        resource = self.store.get_playback_resource(resource_id)
+        if not resource:
             return DIRECT_DOWNLOADER_NAME, None, None, "资源不存在或已移除"
         target_dir = Path(download_dir).expanduser().resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
