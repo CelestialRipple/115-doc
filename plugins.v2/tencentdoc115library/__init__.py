@@ -132,7 +132,7 @@ class TencentDoc115Library(_PluginBase):
     plugin_name = "腾讯文档115媒体库"
     plugin_desc = "同步腾讯普通/智能表中的115分享、磁力和ED2K，使用MoviePilot刮削并按需返回115直链。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png"
-    plugin_version = "0.13.9"
+    plugin_version = "0.13.10"
     plugin_author = "Codex"
     author_url = "https://github.com/CelestialRipple/115-doc"
     plugin_config_prefix = "tencentdoc115library_"
@@ -1393,6 +1393,7 @@ refresh(); setInterval(refresh,1000);
             **totals,
         )
         first_batch = True
+        paused_rows: Dict[str, int] = {}
         while not self._stop_event.is_set() and not self._pause_event.is_set():
             # 定时任务每天从首行扫描全部已选工作表；同一次任务的后续批次
             # 仍沿 SQLite 检查点继续。手动任务保留原有断点续跑行为。
@@ -1426,13 +1427,20 @@ refresh(); setInterval(refresh,1000);
                     **totals,
                 )
                 return {"status": final_phase, **totals}
-            if int(result.get("processed_pages") or 0) == 0:
+            sheet_id = str(result.get("checkpoint_sheet") or "")
+            next_row = int(result.get("checkpoint_row") or 0)
+            if (
+                int(result.get("processed_pages") or 0) <= 0
+                or not sheet_id
+                or next_row <= paused_rows.get(sheet_id, 0)
+            ):
                 self._set_pipeline_status(
                     phase="failed",
-                    message="目录同步暂停但没有推进分页，请检查工作表状态",
+                    message="目录同步的分页检查点未前进，已停止任务并保留断点",
                     **totals,
                 )
                 return {"status": "failed", **totals}
+            paused_rows[sheet_id] = next_row
 
         if self._stop_event.is_set():
             self._set_pipeline_status(
@@ -1752,7 +1760,7 @@ refresh(); setInterval(refresh,1000);
             return self._clear_all_data()
 
     def _clear_all_data(self) -> Response:
-        """仅清除有归属记录且内容未变化的插件输出。"""
+        """清空目录数据库和工作表配置，保留本地媒体文件。"""
         if self._direct_downloader and self._direct_downloader.has_active_tasks():
             return Response(success=False, message="请先停止并等待下载任务结束")
         if self._future and not self._future.done():
@@ -1761,10 +1769,10 @@ refresh(); setInterval(refresh,1000);
             return Response(
                 success=False,
                 message=(
-                    "请先在插件配置中开启“我确认清空全部插件数据和生成元数据”并保存"
+                    "请先在插件配置中开启“我确认清空插件数据库和 115 离线缓存”并保存"
                 ),
             )
-        if not self._store or not self._builder:
+        if not self._store:
             return Response(success=False, message="插件尚未初始化")
         try:
             offline_cleanup = (
@@ -1778,7 +1786,6 @@ refresh(); setInterval(refresh,1000);
                     message="115离线缓存清理失败或正在使用，已保留数据库记录供稍后重试",
                     data=offline_cleanup,
                 )
-            cleanup = self._builder.clear_generated_output()
             self._store.clear_all()
             if self._gateway:
                 self._gateway.clear_cache()
@@ -1792,23 +1799,24 @@ refresh(); setInterval(refresh,1000);
                     updated_config.pop(key, None)
             updated_config["clear_confirmation"] = False
             self._replace_config(updated_config)
+            message = (
+                "已清空插件数据库和工作表配置，保留了输出目录中的所有文件。"
+                "请重新发现工作表并同步，自选资源需重新导入。"
+            )
             self._set_pipeline_status(
                 phase="idle",
-                message="数据已清空，请重新发现工作表并开始同步",
+                message=message,
                 synced_pages=0,
                 synced_rows=0,
                 built=0,
                 success=0,
                 failed=0,
             )
-            retained_files = int(cleanup.get("retained_files") or 0)
-            message = (
-                f"已清空数据库并删除 {int(cleanup.get('deleted_files') or 0)} 个 "
-                "STRM/元数据文件"
+            return Response(
+                success=True,
+                message=message,
+                data={"deleted_files": 0, "freed_bytes": 0, "output_preserved": True},
             )
-            if retained_files:
-                message += f"；为安全起见保留了 {retained_files} 个其它文件"
-            return Response(success=True, message=message, data=cleanup)
         except Exception as error:
             logger.error(f"清空腾讯文档115媒体库失败：{error}", exc_info=True)
             return Response(success=False, message=str(error))
@@ -1993,7 +2001,7 @@ refresh(); setInterval(refresh,1000);
                 "path": "/clear-all",
                 "endpoint": self.clear_all_data,
                 "methods": ["POST"],
-                "summary": "清空插件数据库和生成内容",
+                "summary": "清空插件数据库和 115 离线缓存，保留本地文件",
                 "auth": "bear",
             },
             {
@@ -2629,9 +2637,9 @@ refresh(); setInterval(refresh,1000);
                             "variant": "tonal",
                             "class": "mb-3",
                             "text": (
-                                "危险操作：开启确认开关并保存后，详情页的清空按钮会"
-                                "清空 SQLite，并删除输出目录内的 STRM、NFO 和图片。"
-                                "其它类型文件会保留。"
+                                "清空插件数据库会移除工作表配置、资源索引、自选记录和插件的 115 离线缓存。"
+                                "本地 STRM、NFO 和图片会保留。旧 STRM 可能无法播放，"
+                                "请先备份数据库和自选链接。升级插件无需清空。"
                             ),
                         },
                     },
@@ -2646,7 +2654,7 @@ refresh(); setInterval(refresh,1000);
                                         "component": "VSwitch",
                                         "props": {
                                             "model": "clear_confirmation",
-                                            "label": "我确认清空全部插件数据和生成元数据",
+                                            "label": "我确认清空插件数据库和 115 离线缓存",
                                             "color": "error",
                                         },
                                     }
@@ -2732,7 +2740,7 @@ refresh(); setInterval(refresh,1000);
                 "info",
             ),
             (
-                "清空并重新开始",
+                "清空插件数据库",
                 "mdi-delete-alert",
                 "clear-all",
                 "error",

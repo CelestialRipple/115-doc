@@ -86,13 +86,13 @@ def test_partial_scrape_is_retried_instead_of_treated_as_complete(tmp_path):
     assert calls, "A leftover poster prevents all future scraping, even with no NFO"
 
 
-def test_clear_preserves_untracked_user_metadata(tmp_path):
-    build = builder(tmp_path)
+def test_clear_preserves_untracked_user_metadata(plugin, tmp_path):
     directory = tmp_path / "output" / "existing-user-library"
     directory.mkdir(parents=True)
     original = directory / "user-owned.nfo"
     original.write_text("user metadata, never generated or recorded by the plugin")
-    build.clear_generated_output()
+    plugin._config["clear_confirmation"] = True
+    assert plugin.clear_all_data().success
     assert original.exists(), "Cleanup deletes untracked files based only on suffix"
 
 

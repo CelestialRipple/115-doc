@@ -867,18 +867,27 @@ class CatalogStore:
         """
         now = utc_now()
         with self._lock, self.connection() as connection:
-            for resource in resources:
+            # 同一页重复资源沿用最后一行。跨页评分更新也只改展示信息，
+            # 不使用包含评分的 row_hash 判断 STRM 是否需要重建。
+            unique = {r["resource_id"]: r for r in resources}
+            for resource in unique.values():
                 existing = connection.execute(
-                    "SELECT row_hash, group_name, status FROM resource "
+                    "SELECT title, version, share_url, media_type, year, group_name, "
+                    "status FROM resource "
                     "WHERE resource_id = ?",
                     (resource["resource_id"],),
                 ).fetchone()
                 changed = bool(
                     existing
                     and (
-                        existing["row_hash"] != resource["row_hash"]
-                        or existing["group_name"] != resource["group_name"]
-                        or existing["status"] == "removed"
+                        existing["status"] == "removed"
+                        or any(
+                            (existing[key] or "") != (resource.get(key) or "")
+                            for key in (
+                                "title", "version", "share_url", "media_type",
+                                "year", "group_name",
+                            )
+                        )
                     )
                 )
                 connection.execute(
@@ -944,12 +953,12 @@ class CatalogStore:
                         "DELETE FROM resource_file WHERE resource_id = ?",
                         (resource["resource_id"],),
                     )
-            connection.execute(
+            advanced = connection.execute(
                 """
                 UPDATE sheet_state
                 SET checkpoint_row = ?, header_json = ?,
                     processed_rows = processed_rows + ?, updated_at = ?
-                WHERE sheet_id = ? AND scan_id = ?
+                WHERE sheet_id = ? AND scan_id = ? AND checkpoint_row < ?
                 """,
                 (
                     next_row,
@@ -958,8 +967,11 @@ class CatalogStore:
                     now,
                     sheet_id,
                     scan_id,
+                    next_row,
                 ),
             )
+            if advanced.rowcount != 1:
+                raise ValueError("分页检查点未前进或扫描已失效，本页已回滚")
 
     def pause_sheet_scan(self, sheet_id: str, error: Optional[str] = None) -> None:
         """
@@ -989,7 +1001,7 @@ class CatalogStore:
             connection.execute(
                 """
                 UPDATE resource SET status = 'removed', updated_at = ?
-                WHERE sheet_id = ? AND last_seen_scan <> ?
+                WHERE sheet_id = ? AND last_seen_scan <> ? AND status <> 'removed'
                 """,
                 (now, sheet_id, scan_id),
             )
@@ -1443,38 +1455,57 @@ class CatalogStore:
         resource_id: str,
         files: List[Dict[str, Any]],
     ) -> None:
-        """
-        替换电视剧资源的文件展开结果
-
-        :param resource_id (str): 资源 ID
-        :param files (List): 分享文件信息列表
-        """
-        now = utc_now()
-        with self._lock, self.connection() as connection:
-            connection.execute(
-                "DELETE FROM resource_file WHERE resource_id = ?",
-                (resource_id,),
+        """按整部影片/剧集比对文件，一个事务只提交新增、变化和消失的记录。"""
+        desired = {}
+        for item in files:
+            file_id = item["file_id"]
+            if file_id is None or not str(file_id):
+                raise ValueError("分享文件缺少 ID")
+            file_id = str(file_id)
+            data = (
+                item["file_name"], item.get("file_path"), int(item.get("file_size") or 0),
+                item.get("season"), item.get("episode"), item.get("strm_path"),
             )
-            for item in files:
-                connection.execute(
+            if file_id in desired and desired[file_id] != data:
+                raise ValueError("同一分享文件 ID 存在冲突，已保留原索引")
+            desired[file_id] = data
+
+        with self._lock, self.connection() as connection:
+            connection.execute("BEGIN")
+            current = {
+                row[0]: tuple(row[1:])
+                for row in connection.execute(
+                    "SELECT file_id, file_name, file_path, file_size, season, episode, "
+                    "strm_path FROM resource_file WHERE resource_id = ?",
+                    (resource_id,),
+                )
+            }
+            removed = current.keys() - desired.keys()
+            now = utc_now()
+            changes = [
+                (resource_id, file_id, *data, now, now)
+                for file_id, data in desired.items()
+                if current.get(file_id) != data
+            ]
+            if removed:
+                connection.executemany(
+                    "DELETE FROM resource_file WHERE resource_id = ? AND file_id = ?",
+                    ((resource_id, file_id) for file_id in removed),
+                )
+            if changes:
+                connection.executemany(
                     """
                     INSERT INTO resource_file (
                         resource_id, file_id, file_name, file_path, file_size,
                         season, episode, strm_path, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(resource_id, file_id) DO UPDATE SET
+                        file_name = excluded.file_name, file_path = excluded.file_path,
+                        file_size = excluded.file_size, season = excluded.season,
+                        episode = excluded.episode, strm_path = excluded.strm_path,
+                        updated_at = excluded.updated_at
                     """,
-                    (
-                        resource_id,
-                        item["file_id"],
-                        item["file_name"],
-                        item.get("file_path"),
-                        int(item.get("file_size") or 0),
-                        item.get("season"),
-                        item.get("episode"),
-                        item.get("strm_path"),
-                        now,
-                        now,
-                    ),
+                    changes,
                 )
 
     def get_resource_file(

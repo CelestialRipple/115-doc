@@ -69,7 +69,7 @@ def main() -> None:
         assert "STRM 与刮削进度" in page_text
         assert "重试全部失败并生成" in page_text
         assert "内置直链网关" in page_text
-        assert "清空并重新开始" in page_text
+        assert "清空插件数据库" in page_text
         assert "迁移现有目录" in page_text
         assert "添加自选资源" in page_text
         assert "自选资源导入进度" in page_text
@@ -86,7 +86,7 @@ def main() -> None:
             @staticmethod
             def recognize_by_meta(metainfo, obtain_images=False):
                 assert obtain_images is True
-                return SimpleNamespace(type=metainfo.type)
+                return SimpleNamespace(type=metainfo.type, tmdb_id="123")
 
         library_module.MediaChain = LegacyMediaChain
         library_module.MetaInfo = lambda title, subtitle=None: SimpleNamespace(
@@ -355,7 +355,8 @@ def main() -> None:
         clear_response = plugin.clear_all_data()
         assert clear_response.success is True
         assert store.list_sheets() == []
-        assert not list(output_root.rglob("*.strm"))
+        assert Path(movie_path).is_file()
+        assert not (output_root / ".tencentdoc115-owned.json").exists()
         assert (output_root / "movie.nfo").read_text() == "metadata"
         assert (output_root / "keep.txt").is_file()
         assert plugin._config["clear_confirmation"] is False
@@ -369,6 +370,8 @@ def main() -> None:
                     return {
                         "status": "paused",
                         "message": "继续",
+                        "checkpoint_sheet": "smoke-sheet",
+                        "checkpoint_row": 21,
                         "processed_pages": 2,
                         "processed_rows": 20,
                     }

@@ -453,3 +453,89 @@ def test_search_save_overrides_survive_incremental_sheet_sync(tmp_path: Path) ->
     configured = store.get_resource("resource-1")
     assert configured["save_group_name"] == "我的收藏"
     assert configured["save_media_mode"] == "tv"
+
+
+def test_same_page_and_cross_page_ratings_never_requeue_or_drop_playback(tmp_path):
+    store = _store(tmp_path)
+    sid = "sheet-1"
+    rid = "resource-1"
+    scan = store.begin_sheet_scan(sid)["scan_id"]
+    store.save_page(sid, scan, 3, {}, [_resource()], 1)
+    store.complete_sheet_scan(sid, scan)
+    store.update_resource_status(
+        rid, "ready", strm_path="/library/demo.strm",
+        strm_status="ready", scrape_status="ready", resolved_file_id="1",
+    )
+    store.replace_resource_files(rid, [{"file_id": "1", "file_name": "demo.mkv"}])
+    first = store.get_resource_file(rid, "1")
+    for index in range(3):
+        scan = store.begin_sheet_scan(sid)["scan_id"]
+        lower = dict(_resource("low"), rating="7.5")
+        final = dict(_resource(f"new-{index}"), row_number=4, rating=f"8.{index}")
+        store.save_page(sid, scan, 4, {}, [_resource(), lower], 2)
+        assert store.get_resource(rid)["rating"] == "7.5"
+        assert store.get_resource_file(rid, "1") == first
+        store.save_page(sid, scan, 5, {}, [final], 1)
+        store.complete_sheet_scan(sid, scan)
+        row = store.get_resource(rid)
+        assert row["rating"] == final["rating"] and row["row_hash"] == final["row_hash"]
+        assert row["status"] == row["strm_status"] == row["scrape_status"] == "ready"
+        assert row["strm_path"] == "/library/demo.strm" and row["resolved_file_id"] == "1"
+        assert store.get_resource_file(rid, "1") == first
+        assert store.list_build_candidates(10, sheet_ids=[sid]) == []
+
+    scan = store.begin_sheet_scan(sid)["scan_id"]
+    store.save_page(sid, scan, 3, {}, [dict(final, year="2025")], 1)
+    assert store.get_resource(rid)["status"] == "pending"
+
+
+def test_file_batch_is_atomic_and_only_touches_changed_episodes(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+    import pytest
+
+    store = _store(tmp_path)
+    scan = store.begin_sheet_scan("sheet-1")["scan_id"]
+    store.save_page("sheet-1", scan, 3, {}, [_resource()], 1)
+    rid = "resource-1"
+    files = [
+        {"file_id": str(i), "file_name": f"S01E{i:02}.mkv", "episode": i, "season": 1}
+        for i in range(1, 25)
+    ]
+    connect = store.connection
+    batches = []
+
+    @contextmanager
+    def observed():
+        with connect() as connection:
+            yield connection
+            batches.append(connection.total_changes)
+
+    monkeypatch.setattr(store, "connection", observed)
+    store.replace_resource_files(rid, files)
+    store.replace_resource_files(rid, list(reversed(files)))
+    delta = [dict(files[0], file_size=512), *files[1:23], dict(files[23], file_id="25")]
+    store.replace_resource_files(rid, delta)
+    assert batches == [24, 0, 3]
+    assert store.get_resource_file(rid, "1")["file_size"] == 512
+    assert store.get_resource_file(rid, "24") is None
+    before = store.list_resource_files(rid)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.replace_resource_files(rid, [files[0], dict(files[1], file_name=None)])
+    assert store.list_resource_files(rid) == before
+    with pytest.raises(ValueError, match="冲突"):
+        store.replace_resource_files(rid, [files[0], delta[0]])
+    assert store.list_resource_files(rid) == before
+
+
+def test_stale_or_repeated_checkpoint_rolls_back_page(tmp_path):
+    import pytest
+
+    store = _store(tmp_path)
+    scan = store.begin_sheet_scan("sheet-1")["scan_id"]
+    store.save_page("sheet-1", scan, 3, {}, [_resource()], 1)
+    for bad_scan, next_row in [(scan, 3), (scan, 2), ("obsolete", 10)]:
+        with pytest.raises(ValueError, match="回滚"):
+            store.save_page("sheet-1", bad_scan, next_row, {}, [dict(_resource(), year="1995")], 1)
+        assert store.get_resource("resource-1")["year"] == "2024"
+        assert store.get_sheet("sheet-1")["checkpoint_row"] == 3

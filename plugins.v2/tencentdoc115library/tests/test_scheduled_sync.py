@@ -20,7 +20,10 @@ def test_scheduled_sync_finishes_all_pages_then_builds_pending(plugin, monkeypat
         def sync(self, mode="manual", reset=False):
             self.calls.append((mode, reset))
             if len(self.calls) % 2:
-                return {"status": "paused", "processed_pages": 5, "processed_rows": 500}
+                return {
+                    "status": "paused", "processed_pages": 5, "processed_rows": 500,
+                    "checkpoint_sheet": "enabled-sheet", "checkpoint_row": 501,
+                }
             return {"status": "completed", "processed_pages": 1, "processed_rows": 50}
 
     class Builder:
@@ -111,3 +114,21 @@ def test_scheduled_sync_does_not_report_build_failure_as_complete(plugin):
         }
     )
     assert plugin._sync_all_and_build(mode="automatic")["status"] == "failed"
+
+
+def test_pipeline_rejects_duplicate_checkpoint_even_when_pages_are_reported(plugin):
+    calls = []
+
+    def sync(**kwargs):
+        calls.append(kwargs)
+        assert len(calls) <= 2
+        return {
+            "status": "paused", "processed_pages": 5, "processed_rows": 500,
+            "checkpoint_sheet": "sheet-a", "checkpoint_row": 501,
+        }
+
+    plugin._synchronizer = SimpleNamespace(sync=sync)
+    plugin._builder = SimpleNamespace()
+    assert plugin._sync_all_and_build(mode="automatic")["status"] == "failed"
+    assert len(calls) == 2
+    assert "检查点未前进" in plugin._pipeline_snapshot()["message"]

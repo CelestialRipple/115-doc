@@ -32,7 +32,6 @@ except ImportError:
 from .resolver import ShareResolutionError, ShareResolver
 from .source_link import is_offline_link, offline_file_hint
 from .store import CatalogStore
-from .ownership import MANIFEST, load_owned, owned_unchanged, record_owned, fingerprint
 
 INVALID_PATH_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 MAX_PATH_SEGMENT_BYTES = 180
@@ -519,17 +518,41 @@ class LibraryBuilder:
         copied = False
         metadata_suffixes = GENERATED_METADATA_SUFFIXES - {".strm", ".tmp"}
         for path in source.rglob("*"):
-            if not path.is_file() or path.suffix.lower() not in metadata_suffixes:
+            if (
+                path.suffix.lower() not in metadata_suffixes
+                or path.is_symlink()
+                or not path.is_file()
+            ):
                 continue
             relative = path.relative_to(source)
             destination = target / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists():
+            if destination.exists() or destination.is_symlink():
                 continue
             try:
                 os.link(path, destination)
+            except FileExistsError:
+                continue
             except OSError:
-                shutil.copy2(path, destination)
+                # 跨卷或不支持硬链接时也只新建。检查后 Emby 可能刚写入了修正。
+                with path.open("rb") as original:
+                    try:
+                        output = destination.open("xb")
+                    except FileExistsError:
+                        continue
+                    with output:
+                        try:
+                            shutil.copyfileobj(original, output)
+                            output.flush()
+                        except OSError:
+                            try:
+                                if os.path.samestat(
+                                    os.fstat(output.fileno()), destination.lstat()
+                                ):
+                                    destination.unlink()
+                            except OSError:
+                                pass
+                            raise
             copied = True
         return copied
 
@@ -577,12 +600,7 @@ class LibraryBuilder:
         while True:
             source = self._metadata_source(resource, mediainfo, directory)
             if source:
-                before_copy = set(directory.rglob("*"))
                 self._copy_metadata(source, directory)
-                record_owned(
-                    Path(self.config_provider()["output_root"]),
-                    (p for p in directory.rglob("*") if p not in before_copy),
-                )
             with self._metadata_lock:
                 event = self._metadata_inflight.get(key)
                 if event is None:
@@ -596,7 +614,6 @@ class LibraryBuilder:
             # 同一个媒体已有任务正在刮削，等待它写完后再建立本目录的
             # 硬链接/副本；若对方失败，下一轮会成为新的执行者重试。
             event.wait()
-        before = set(directory.rglob("*"))
         try:
             self._scrape(directory, meta, mediainfo)
             expected["metadata"] = sorted(
@@ -606,91 +623,16 @@ class LibraryBuilder:
                 and not p.is_symlink()
                 and p.suffix.lower() in GENERATED_METADATA_SUFFIXES - {".strm", ".tmp"}
             )
-            if marker.is_symlink():
-                raise LibraryBuildError("刮削完成标记不能是符号链接")
-            marker.write_text(
-                json.dumps(expected, ensure_ascii=False), encoding="utf-8"
+            self._write_if_changed(
+                marker, json.dumps(expected, ensure_ascii=False), "刮削完成标记"
             )
             self._remember_metadata(resource, mediainfo, directory)
             return False
         finally:
-            try:
-                record_owned(
-                    Path(self.config_provider()["output_root"]),
-                    (p for p in directory.rglob("*") if p not in before or p == marker),
-                )
-            finally:
-                with self._metadata_lock:
-                    if self._metadata_inflight.get(key) is event:
-                        self._metadata_inflight.pop(key, None)
-                event.set()
-
-    def clear_generated_output(self) -> Dict[str, int]:
-        """
-        清除输出目录内的 STRM、NFO、图片和临时文件并保留其它文件
-
-        :return Dict: 删除文件数、保留文件数和释放字节数
-
-        :raises LibraryBuildError: 输出目录过宽或是符号链接时拒绝清空
-        """
-        raw_root = str(self.config_provider().get("output_root") or "").strip()
-        if not raw_root:
-            raise LibraryBuildError("未配置 STRM 输出目录")
-        configured_root = Path(raw_root).expanduser()
-        if configured_root.is_symlink():
-            raise LibraryBuildError("输出目录是符号链接，为避免误删已拒绝清空")
-        root = configured_root.resolve()
-        forbidden_paths = {
-            Path("/"),
-            Path("/config"),
-            Path("/data"),
-            Path("/media"),
-            Path("/mnt"),
-            Path.home().resolve(),
-        }
-        if root in forbidden_paths or len(root.parts) < 3:
-            raise LibraryBuildError(f"输出目录范围过大，已拒绝清空：{root}")
-        if not root.exists():
-            return {"deleted_files": 0, "retained_files": 0, "freed_bytes": 0}
-        if not root.is_dir():
-            raise LibraryBuildError(f"输出路径不是目录：{root}")
-        deleted_files = 0
-        retained_files = 0
-        freed_bytes = 0
-        directories: List[Path] = []
-        owned = load_owned(root)
-        for path in root.rglob("*"):
-            if path.is_symlink():
-                retained_files += 1
-                continue
-            if path.is_dir():
-                directories.append(path)
-                continue
-            if path.name == MANIFEST:
-                continue
-            if not owned_unchanged(root, path, owned):
-                retained_files += 1
-                continue
-            try:
-                freed_bytes += path.stat().st_size
-            except OSError:
-                pass
-            path.unlink()
-            deleted_files += 1
-        for directory in sorted(
-            directories,
-            key=lambda item: len(item.parts),
-            reverse=True,
-        ):
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
-        return {
-            "deleted_files": deleted_files,
-            "retained_files": retained_files,
-            "freed_bytes": freed_bytes,
-        }
+            with self._metadata_lock:
+                if self._metadata_inflight.get(key) is event:
+                    self._metadata_inflight.pop(key, None)
+            event.set()
 
     @staticmethod
     def _merge_move_directory(source: Path, target: Path) -> None:
@@ -784,7 +726,6 @@ class LibraryBuilder:
                 "failed": 0,
             }
         root = configured_root.resolve()
-        existing_ownership = load_owned(root)
         if (
             root
             in {Path("/"), Path("/config"), Path("/data"), Path("/media"), Path("/mnt")}
@@ -965,21 +906,6 @@ class LibraryBuilder:
                     str(new_strm_path),
                     file_paths,
                 )
-                migrated_owned = []
-                for old_name, expected_digest in existing_ownership.items():
-                    try:
-                        relative = (root / old_name).relative_to(source_directory)
-                    except ValueError:
-                        continue
-                    candidate = target_directory / relative
-                    if (
-                        not candidate.is_symlink()
-                        and candidate.is_file()
-                        and fingerprint(candidate) == expected_digest
-                    ):
-                        migrated_owned.append(candidate)
-                if migrated_owned:
-                    record_owned(root, migrated_owned)
                 updated += 1
             except Exception as error:
                 failed += 1
@@ -1023,26 +949,29 @@ class LibraryBuilder:
         return f"{url}?{urlencode(query)}"
 
     def _write_strm(self, path: Path, url: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        expected = f"{url}\n"
+        self._write_if_changed(path, f"{url}\n", "STRM 目标")
+
+    @staticmethod
+    def _write_if_changed(path: Path, expected: str, label: str) -> None:
+        """内容相同就不创建临时文件，避免触发媒体库变更事件。"""
         if path.is_symlink():
-            raise LibraryBuildError("STRM 目标不能是符号链接")
-        if not path.exists() or path.read_text(encoding="utf-8") != expected:
-            with NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=".td115-",
-                suffix=".tmp",
-                delete=False,
-            ) as output:
-                temporary = Path(output.name)
-                output.write(expected)
-            try:
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        record_owned(Path(self.config_provider()["output_root"]).expanduser(), [path])
+            raise LibraryBuildError(f"{label}不能是符号链接")
+        content = expected.encode("utf-8")
+        try:
+            if path.stat().st_size == len(content) and path.read_bytes() == content:
+                return
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        output = NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=".td115-", suffix=".tmp", delete=False
+        )
+        temporary = Path(output.name)
+        try:
+            with output:
+                output.write(content)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _file_item(path: Path) -> FileItem:
@@ -1215,6 +1144,7 @@ class LibraryBuilder:
         if source_files is None:
             source_files = self.resolver.list_video_files(resource["share_url"])
         expanded_files: List[Dict[str, Any]] = []
+        used_paths = set()
         identified_files = []
         media_name = self._media_directory_name(resource, mediainfo)
         for source_file in source_files:
@@ -1247,13 +1177,14 @@ class LibraryBuilder:
             strm_path = season_directory / strm_file_name(
                 f"{media_name} - S{season:02d}E{episode:02d} [uid={identity}]"
             )
-            if any(item.get("strm_path") == str(strm_path) for item in expanded_files):
+            if strm_path in used_paths:
                 suffix = episode_identity(
                     str(source_file["file_id"]) + ":" + str(source_file["file_name"])
                 )
                 strm_path = season_directory / strm_file_name(
                     f"{media_name} - S{season:02d}E{episode:02d} [uid={identity}{suffix}]"
                 )
+            used_paths.add(strm_path)
             self._write_strm(
                 strm_path,
                 self._play_url(

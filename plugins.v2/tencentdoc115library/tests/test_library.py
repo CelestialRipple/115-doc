@@ -100,7 +100,10 @@ def test_migrate_shared_old_directory_splits_strm_without_rescraping(
         stop_event=Event(),
         pause_event=Event(),
     )
+    legacy = root / ".tencentdoc115-owned.json"
+    legacy.write_text("incomplete old index", encoding="utf-8")
     result = builder.migrate_existing_output()
+    assert legacy.read_text(encoding="utf-8") == "incomplete old index"
 
     assert result["status"] == "completed"
     target_a = root / "共享" / "工作表甲" / "测试电影 (2024)"

@@ -26,6 +26,20 @@ class TencentDocumentError(RuntimeError):
     """腾讯文档 API 请求或响应错误"""
 
 
+def next_page_offset(offset: int, value: Any, count: int, label: str) -> int:
+    """只校验还有下一页的响应。末页允许返回空值或零作为结束标记。"""
+    if not count:
+        raise TencentDocumentError(f"{label}返回空页却仍有下一页，已停止分页")
+    if not re.fullmatch(r"[0-9]+", str(value).strip()):
+        raise TencentDocumentError(f"{label}下一页位置无效，已停止分页")
+    next_offset = int(value)
+    if next_offset <= offset:
+        raise TencentDocumentError(
+            f"{label}分页位置未前进（{offset} → {next_offset}），已停止分页"
+        )
+    return next_offset
+
+
 class TencentDocumentClient:
     """
     腾讯文档在线表格 V3 客户端
@@ -454,7 +468,7 @@ class TencentDocumentClient:
             )
         return {
             "rows": rows,
-            "start_row": int(grid_data.get("startRow") or start_row - 1) + 1,
+            "start_row": int(grid_data.get("startRow", start_row - 1)) + 1,
             "requested_rows": safe_rows,
             "raw_row_count": len(raw_rows),
         }
@@ -697,12 +711,9 @@ class TencentDocumentMcpClient:
                 self._find_value(data, "has_more", "hasMore", default=False)
             )
             next_offset = self._find_value(data, "next", "next_offset", "nextOffset")
-            if not has_more or not fields:
+            if not has_more:
                 break
-            try:
-                offset = int(next_offset)
-            except (TypeError, ValueError):
-                offset += len(fields)
+            offset = next_page_offset(offset, next_offset, len(fields), "智能表字段")
         if not titles:
             raise TencentDocumentError(f"智能表 {sheet_id} 没有可读取字段")
         return titles
@@ -803,10 +814,11 @@ class TencentDocumentMcpClient:
             total = int(total or 0)
         except (TypeError, ValueError):
             total = 0
-        try:
-            next_offset = int(next_offset)
-        except (TypeError, ValueError):
-            next_offset = int(offset or 0) + len(records)
+        offset = arguments["offset"]
+        next_offset = (
+            next_page_offset(offset, next_offset, len(records), "智能表记录")
+            if has_more else offset + len(records)
+        )
         return {
             "records": records,
             "total": total,

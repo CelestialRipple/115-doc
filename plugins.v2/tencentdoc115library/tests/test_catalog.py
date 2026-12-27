@@ -607,3 +607,93 @@ def test_sync_continues_next_incomplete_sheet_before_new_round(tmp_path) -> None
     assert synchronizer.sync()["status"] == "completed"
     assert synchronizer.sync()["status"] == "paused"
     assert calls == ["sheet-a", "sheet-b", "sheet-a"]
+
+
+def test_mcp_stalled_field_or_record_cursor_is_not_retried(monkeypatch):
+    import pytest
+    from tencentdoc115library.client import TencentDocumentError
+
+    client = TencentDocumentMcpClient("test")
+    calls = []
+
+    def tool(name, arguments):
+        calls.append((name, arguments["offset"]))
+        assert len(calls) <= 2
+        return {
+            "has_more": True, "next": 5,
+            "fields": [{"title": "测试"}], "records": [{"id": "1"}],
+        }
+
+    monkeypatch.setattr(client, "_tool", tool)
+    with pytest.raises(TencentDocumentError, match="未前进"):
+        client.get_fields("f", "s")
+    assert [c[1] for c in calls] == [0, 5]
+    for cursor in [5, "3", -1, None, "bad", True]:
+        monkeypatch.setattr(client, "_tool", lambda *a: {
+            "records": [{"id": "1"}], "has_more": True, "next": cursor,
+        })
+        with pytest.raises(TencentDocumentError, match="位置"):
+            client.get_records("f", "s", 5, 10)
+
+
+def test_smart_sheet_bad_page_preserves_checkpoint_and_terminal_zero_is_valid(tmp_path):
+    from types import SimpleNamespace
+
+    store = CatalogStore(tmp_path / "catalog.db")
+    store.upsert_sheets([{
+        "sheet_id": "s", "title": "test", "remote_sheet_id": "r",
+        "mcp_file_id": "f", "source_kind": "smartsheet",
+    }])
+    cfg = {"sheet_s_enabled": True, "sheet_s_group": "电影", "sheet_s_media_mode": "movie"}
+    calls = []
+    pages = iter([
+        ("first", True, 1), ("duplicate", True, 1), ("", True, 2),
+        ("", False, 0), ("last", False, 0),
+    ])
+
+    def records(offset, **kw):
+        calls.append(offset)
+        title, more, cursor = next(pages)
+        return {
+            "records": [{"电影名称": title, "网盘链接": f"https://115.com/s/{title}"}] if title else [],
+            "total": 2, "requested_rows": 1, "has_more": more, "next": cursor,
+        }
+
+    api = SimpleNamespace(
+        get_records=records, get_fields=lambda **kw: ["电影名称", "网盘链接"],
+        record_values=lambda row: row,
+    )
+    sync = CatalogSynchronizer(
+        store=store, client_factory=object, mcp_client_factory=lambda: api,
+        config_provider=lambda: dict(cfg), config_updater=cfg.update, stop_event=Event(),
+    )
+    for count in [1, 0, 0]:
+        result = sync.sync()
+        assert result["status"] == "failed" and result["processed_pages"] == count
+        assert store.get_sheet("s")["checkpoint_row"] == 2
+        assert store.get_sheet("s")["scan_status"] == "paused"
+        assert not store.search_resources("duplicate", ready_only=False)
+    assert sync.sync()["status"] == "completed"
+    assert calls == [0, 1, 1, 1, 1]
+    assert len(store.search_resources("", ready_only=False)) == 2
+
+
+def test_worksheet_invalid_start_or_page_size_does_not_replace_index(tmp_path):
+    from types import SimpleNamespace
+
+    store = CatalogStore(tmp_path / "catalog.db")
+    store.upsert_sheets([{"sheet_id": "s", "title": "test"}])
+    cfg = {"sheet_s_enabled": True}
+    pages = iter([
+        {"rows": [["电影名称", "网盘链接"]], "requested_rows": 1, "start_row": 1},
+        {"rows": [], "requested_rows": 1, "start_row": 1},
+        {"rows": [], "requested_rows": 0, "start_row": 2},
+    ])
+    sync = CatalogSynchronizer(
+        store=store, client_factory=lambda: SimpleNamespace(get_range=lambda **kw: next(pages)),
+        config_provider=lambda: dict(cfg), config_updater=cfg.update, stop_event=Event(),
+    )
+    for count in [1, 0]:
+        result = sync.sync()
+        assert result["status"] == "failed" and result["processed_pages"] == count
+        assert store.get_sheet("s")["checkpoint_row"] == 2

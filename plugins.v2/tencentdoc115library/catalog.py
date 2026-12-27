@@ -14,6 +14,7 @@ from .client import (
     TencentDocumentClient,
     TencentDocumentError,
     TencentDocumentMcpClient,
+    next_page_offset,
 )
 from .source_link import extract_source_links, supported_link
 from .store import CatalogStore
@@ -678,6 +679,8 @@ class CatalogSynchronizer:
                         return {
                             "status": "paused",
                             "message": "已达到本次分页上限，可继续同步",
+                            "checkpoint_sheet": current_sheet_id,
+                            "checkpoint_row": current_row,
                             "processed_pages": processed_pages,
                             "processed_rows": processed_rows,
                         }
@@ -689,6 +692,22 @@ class CatalogSynchronizer:
                             limit=min(requested_rows, 100),
                             view_id=str(sheet.get("view_id") or ""),
                         )
+                        # 第三方客户端也必须在保存任何资源、尺寸或检查点前通过校验。
+                        if smart_page["has_more"]:
+                            next_row = 1 + next_page_offset(
+                                current_row - 1, smart_page.get("next"),
+                                len(smart_page["records"]), "智能表记录",
+                            )
+                        else:
+                            next_row = current_row + max(1, len(smart_page["records"]))
+                        total_rows = int(smart_page["total"] or 0)
+                        if (
+                            not smart_page["has_more"]
+                            and total_rows > current_row - 1 + len(smart_page["records"])
+                        ):
+                            raise TencentDocumentError(
+                                "智能表末页未覆盖声明的总行数，已停止同步并保留断点"
+                            )
                         rows = []
                         for record in smart_page["records"]:
                             values = mcp_client.record_values(record)
@@ -698,16 +717,18 @@ class CatalogSynchronizer:
                         page = {
                             "rows": rows,
                             "requested_rows": smart_page["requested_rows"],
-                            "next": smart_page["next"],
                             "has_more": smart_page["has_more"],
-                            "total": smart_page["total"],
                         }
-                        total_rows = int(smart_page["total"] or total_rows)
-                        self.store.update_sheet_dimensions(
-                            current_sheet_id,
-                            total_rows,
-                            len(smart_headers),
-                        )
+                        if (
+                            total_rows != int(sheet.get("used_row_count") or 0)
+                            or len(smart_headers) != int(sheet.get("used_column_count") or 0)
+                        ):
+                            self.store.update_sheet_dimensions(
+                                current_sheet_id, total_rows, len(smart_headers)
+                            )
+                            sheet.update(
+                                used_row_count=total_rows, used_column_count=len(smart_headers)
+                            )
                     else:
                         page = client.get_range(
                             file_id=str(
@@ -721,6 +742,13 @@ class CatalogSynchronizer:
                             column_count=column_count,
                         )
                         rows = page["rows"]
+                        if int(page.get("start_row", current_row)) != current_row:
+                            raise TencentDocumentError(
+                                f"普通表返回的起始行与请求的第 {current_row} 行不一致，已停止分页"
+                            )
+                        next_row = current_row + int(page["requested_rows"])
+                        if next_row <= current_row:
+                            raise TencentDocumentError("普通表分页位置未前进，已停止分页")
                     if source_kind != "smartsheet" and current_row == 1 and rows:
                         identified_headers = CatalogParser.identify_headers(rows[0])
                         if identified_headers:
@@ -742,10 +770,8 @@ class CatalogSynchronizer:
                         if resource:
                             resources.append(resource)
                     if source_kind == "smartsheet":
-                        next_row = int(page["next"]) + 1
                         source_row_count = len(rows)
                     else:
-                        next_row = current_row + int(page["requested_rows"])
                         source_row_count = max(
                             len(rows) - (1 if current_row == 1 else 0), 0
                         )
@@ -772,11 +798,7 @@ class CatalogSynchronizer:
                     reached_known_end = bool(total_rows and next_row > total_rows)
                     reached_short_page = len(rows) < int(page["requested_rows"])
                     if source_kind == "smartsheet":
-                        reached_known_end = bool(
-                            not page.get("has_more")
-                            or not rows
-                            or (total_rows and next_row > total_rows)
-                        )
+                        reached_known_end = not page["has_more"]
                         reached_short_page = False
                     if reached_known_end or reached_short_page or not rows:
                         self.store.complete_sheet_scan(current_sheet_id, scan_id)
